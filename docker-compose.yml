@@ -5,9 +5,12 @@ services:
       POSTGRES_USER: store
       POSTGRES_PASSWORD: local-only
       POSTGRES_DB: store
+    volumes:
+      - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U store"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U store -d store"]
       interval: 3s
+      timeout: 3s
       retries: 20
   store:
     build: { context: ., dockerfile: apps/store/Dockerfile }
@@ -20,3 +23,12 @@ services:
     extra_hosts: ["host.docker.internal:host-gateway"]
     depends_on:
       db: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  pgdata:
