@@ -1,7 +1,7 @@
 # Progress
 
-**Current phase:** 1 done; next is Phase 2 (Docker and CI)
-**Next task:** T2.3 (Workflow: install, lint, test, build, image build)
+**Current phase:** 2 done; next is Phase 3 (AWS)
+**Next task:** T3.1 (Budget alert, EC2, security group, IAM role)
 **Deadline:** not yet given
 **Team (A-D):** not yet assigned
 
@@ -10,15 +10,16 @@
 - T1.1-T1.4: store API, buggy handler, fake provider, React pages
 - T2.1: multi-stage Dockerfile verified (non-root `node`, runs against PostgreSQL 17)
 - T2.2: docker-compose.yml verified with persistent volume `redeliver_pgdata` and healthchecks on both services
+- T2.3: GitHub Actions CI workflow verified green on PR #5 (merge commit `8436035`)
 
 ## Known issues / blocked
-- Store was tested on Node 22; recheck on Node 24
 - /__test__/reset and /state are not built yet (needed before T4.2)
 - Fixed handler not built (T3.3); only HANDLER_MODE=buggy works
 - Weeks remaining and team size unconfirmed; plan assumes 6 weeks, 4 people
 
 ## Session log (newest first)
 <!-- date | who | task | what changed | how verified | next -->
+2026-12-28 | Areeba | T2.3 | GitHub Actions CI workflow created (`.github/workflows/ci.yml`); strict `tsc --noEmit` recorded as Decision #11 | PR #5 merged (`8436035`); backend typecheck, all 7 tests, and build passed; frontend typecheck and build passed; Docker image build passed (reported by user) | T3.1
 2026-12-28 | Areeba | T2.2 | added persistent PostgreSQL named volume (`redeliver_pgdata`), improved PostgreSQL healthcheck (`-d store`, `timeout: 3s`), and added Node-based store healthcheck in `docker-compose.yml` | `docker compose config` passed; `docker compose up --build -d` succeeded; both services reached `healthy`; `GET /health`, `GET /`, and `GET /api/products` returned HTTP 200; PostgreSQL marker survived `docker compose down` and `docker compose up -d`; temporary test table removed and volume preserved | T2.3
 2026-12-28 | Areeba | T2.1 | built existing multi-stage Dockerfile (`redeliver-store:test`, 66.7 MB content size) with no code changes | runtime tested against PostgreSQL 17 as non-root `node`; `GET /health`, `GET /`, and `GET /api/products` returned HTTP 200; temporary containers and network cleaned up | T2.2
 2026-12-28 | Areeba | T0.3 | instructor approved the Redeliver project name and e-commerce topic | confirmed by user | T2.1
