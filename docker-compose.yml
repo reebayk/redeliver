@@ -1,0 +1,22 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: store
+      POSTGRES_PASSWORD: local-only
+      POSTGRES_DB: store
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U store"]
+      interval: 3s
+      retries: 20
+  store:
+    build: { context: ., dockerfile: apps/store/Dockerfile }
+    environment:
+      DATABASE_URL: postgres://store:local-only@db:5432/store
+      WEBHOOK_SECRET: local-only-secret
+      HANDLER_MODE: buggy
+      EFFECT_URL: ${EFFECT_URL:-}
+    ports: ["127.0.0.1:3000:3000"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      db: { condition: service_healthy }

@@ -1,0 +1,8 @@
+:root { color-scheme: light dark; font: 17px/1.5 system-ui, sans-serif; }
+main { max-width: 32rem; margin: 3rem auto; padding: 0 1rem; }
+label { display: grid; grid-template-columns: 1fr auto 4.5rem; gap: 1rem; align-items: center; padding: .7rem 0; border-bottom: 1px solid #8884; }
+input, button { font: inherit; padding: .4rem .6rem; }
+button { margin-top: 1rem; background: #1f5f4a; color: #fff; border: 0; border-radius: 4px; cursor: pointer; }
+button.quiet { background: #6666; color: inherit; }
+button:disabled { opacity: .5; cursor: default; }
+[role=alert] { color: #c0392b; }
