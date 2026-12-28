@@ -12,6 +12,7 @@
 | 8 | Effects go to a sink | Lets the engine see what the app did | Apps need a test adapter |
 | 9 | Public repo from day one | Visible history for portfolio and authorship | Others can see it; secrets discipline is essential |
 | 10 | Single EC2 instance | Cheap and simple | No high availability |
+| 11 | Use strict `tsc --noEmit` instead of ESLint in T2.3 CI | Zero new dependencies; avoids unverified `typescript-eslint` compatibility with TypeScript 7.x | No style/lint rules until a linter is added later |
 
 ## Prior art (be honest in the report)
 Similar open-source tools exist, for example Hookstorm (https://github.com/vyktoremario/hookstorm) and Hookcheck (https://github.com/ljn-forge/hookcheck). Our focus is crash injection, failure shrinking and a visual timeline. Re-check them before claiming any of these as unique.
