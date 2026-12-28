@@ -7,8 +7,8 @@ Phases 0-3 secure the course marks. Do not start crash injection before Phase 3 
 
 ## Phase 0: setup (week 1)
 - [x] T0.1 (B) Public GitHub repo, these files, MIT license, branch protection, secret scanning. Done when: a direct push to main is rejected.
-- [ ] T0.2 (all) Install Node 24, Go, Docker; agree names for A-D. Done when: each runs `docker run hello-world`.
-- [ ] T0.3 (D) Send the proposal to the instructor; check the name "Redeliver" and the e-commerce topic are free. Done when: approval recorded in progress.md.
+- [x] T0.2 (all) Install Node 24, Go, Docker; agree names for A-D. Done when: each runs `docker run hello-world`.
+- [x] T0.3 (D) Send the proposal to the instructor; check the name "Redeliver" and the e-commerce topic are free. Done when: approval recorded in progress.md.
 
 ## Phase 1: store (week 1-2)
 - [x] T1.1 (A) Fastify + TypeScript skeleton, /health, migrations, seed. Done when: health returns 200.
