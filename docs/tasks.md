@@ -18,7 +18,7 @@ Phases 0-3 secure the course marks. Do not start crash injection before Phase 3 
 
 ## Phase 2: Docker and CI (week 2)
 - [x] T2.1 (B) Multi-stage Dockerfile, non-root user. Done when: the image runs the store.
-- [ ] T2.2 (B) docker-compose.yml with store and postgres, healthchecks. Done when: `docker compose up --build` works on a clean clone.
+- [x] T2.2 (B) docker-compose.yml with store and postgres, healthchecks. Done when: `docker compose up --build` works on a clean clone.
 - [ ] T2.3 (B) Workflow: install, lint, test, build, image build. Done when: green on a PR. Take screenshots.
 
 ## Phase 3: AWS (week 3)
