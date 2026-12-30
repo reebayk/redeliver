@@ -24,7 +24,7 @@ Phases 0-3 secure the course marks. Do not start crash injection before Phase 3 
 ## Phase 3: AWS (week 3)
 - [ ] T3.1 (B) Budget alert, EC2, security group, IAM role. Done when: only 80/443 are open.
 - [ ] T3.2 (B) Push to GHCR and deploy with OIDC + SSM. Done when: a merge to main updates the live store.
-- [ ] T3.3 (A) Fixed handler and outbox worker. Done when: unit tests cover duplicate and refund-first. Deploy it as the public store.
+- [ ] T3.3 (A) Fixed handler and outbox worker. Done when: unit tests cover duplicate and refund-first. Deploy it as the public store. (Code & tests verified; deployment pending T3.1/T3.2.)
 
 ## Phase 4: engine core (week 2-4, in parallel)
 - [ ] T4.1 (C) Config loader and event file. Done when: bad config exits 2 with a clear message.

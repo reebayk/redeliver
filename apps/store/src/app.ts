@@ -2,11 +2,14 @@ import { randomUUID } from 'node:crypto';
 import Fastify from 'fastify';
 import type pg from 'pg';
 import { handleBuggy, type PaymentEvent, type SendEffect } from './buggy.js';
+import { handleFixed, startOutboxWorker, type SendEffectWithKey } from './fixed.js';
 import { sign, verify } from './signature.js';
 
-export type Config = { secret: string; effectUrl?: string; selfUrl: string };
+export type HandlerMode = 'buggy' | 'fixed';
+export type Config = { secret: string; effectUrl?: string; selfUrl: string; handlerMode?: HandlerMode };
 
 export function buildApp(db: pg.Pool, config: Config) {
+  const handlerMode: HandlerMode = config.handlerMode ?? 'buggy';
   const app = Fastify({ logger: true });
 
   // Signatures are checked against the exact bytes received, so keep the raw body.
@@ -16,14 +19,26 @@ export function buildApp(db: pg.Pool, config: Config) {
     catch { done(Object.assign(new Error('Invalid JSON'), { statusCode: 400 })); }
   });
 
-  const send: SendEffect = async (kind, orderId) => {
-    if (!config.effectUrl) return app.log.info({ kind, orderId }, 'effect');
+  const sendWithKey: SendEffectWithKey = async (kind, orderId, idempotencyKey) => {
+    if (!config.effectUrl) return app.log.info({ kind, orderId, idempotencyKey }, 'effect');
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (idempotencyKey) headers['idempotency-key'] = idempotencyKey;
     const res = await fetch(`${config.effectUrl}/${kind}`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
+      method: 'POST', headers,
       body: JSON.stringify({ order_id: orderId }), signal: AbortSignal.timeout(5000),
     });
     if (!res.ok) throw new Error(`effect ${kind} failed: ${res.status}`);
   };
+
+  // Buggy mode intentionally sends effects without an Idempotency-Key header.
+  const send: SendEffect = (kind, orderId) => sendWithKey(kind, orderId, '');
+
+  if (handlerMode === 'fixed') {
+    const stopOutbox = startOutboxWorker(db, sendWithKey, {
+      onError: (err) => app.log.error({ err }, 'outbox worker failed'),
+    });
+    app.addHook('onClose', async () => { await stopOutbox(); });
+  }
 
   app.get('/health', async () => { await db.query('SELECT 1'); return { ok: true }; });
 
@@ -93,7 +108,12 @@ export function buildApp(db: pg.Pool, config: Config) {
       return reply.code(400).send({ error: 'Bad event' });
     if (!(await findOrder(event.data.order_id))) return reply.code(404).send({ error: 'Order not found' });
 
-    await handleBuggy(db, event, send);
+    if (handlerMode === 'fixed') {
+      const found = await handleFixed(db, event);
+      if (!found) return reply.code(404).send({ error: 'Order not found' });
+    } else {
+      await handleBuggy(db, event, send);
+    }
     return { received: true };
   });
 
