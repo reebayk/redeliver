@@ -204,7 +204,7 @@ func runPlan(ctx context.Context, cfg *config.Config, events []config.Event, sec
 		Sleep:       sleepFn,
 	}
 
-	sendResults, err := executeSchedule(ctx, p.Schedule, rawByID, singleClient, maxAttempts, baseBackoff, sleepFn, crashCoord)
+	sendResults, err := executeSchedule(ctx, p.Schedule, rawByID, singleClient, maxAttempts, baseBackoff, nowFn, sleepFn, crashCoord)
 	if err != nil {
 		return nil, err
 	}
@@ -327,6 +327,7 @@ func executeSchedule(
 	singleClient *provider.Client,
 	maxAttempts int,
 	baseBackoff time.Duration,
+	nowFn func() time.Time,
 	sleepFn func(context.Context, time.Duration) error,
 	crashCoord *crashCoordinator,
 ) ([]provider.DeliveryResult, error) {
@@ -378,7 +379,7 @@ func executeSchedule(
 					go func(slot int, st plan.DeliveryStep) {
 						defer groupWG.Done()
 						<-start
-						res, err := sendWithFaults(ctx, singleClient, rawByID[st.EventID], st.Drops, maxAttempts, baseBackoff, sleepFn, crashCoord)
+						res, err := sendWithFaults(ctx, singleClient, rawByID[st.EventID], st.Drops, maxAttempts, baseBackoff, nowFn, sleepFn, crashCoord)
 						results[slot] = res
 						if err != nil {
 							recordErr(fmt.Errorf("send event %d (%s): %w", slot, st.EventID, err))
@@ -410,7 +411,7 @@ func executeSchedule(
 					recordErr(fmt.Errorf("delay event %d (%s): %w", slot, st.EventID, err))
 					return
 				}
-				res, err := sendWithFaults(ctx, singleClient, rawByID[st.EventID], st.Drops, maxAttempts, baseBackoff, sleepFn, crashCoord)
+				res, err := sendWithFaults(ctx, singleClient, rawByID[st.EventID], st.Drops, maxAttempts, baseBackoff, nowFn, sleepFn, crashCoord)
 				results[slot] = res
 				if err != nil {
 					recordErr(fmt.Errorf("send event %d (%s): %w", slot, st.EventID, err))
@@ -419,7 +420,7 @@ func executeSchedule(
 			continue
 		}
 
-		res, err := sendWithFaults(ctx, singleClient, rawByID[step.EventID], step.Drops, maxAttempts, baseBackoff, sleepFn, crashCoord)
+		res, err := sendWithFaults(ctx, singleClient, rawByID[step.EventID], step.Drops, maxAttempts, baseBackoff, nowFn, sleepFn, crashCoord)
 		results[i] = res
 		if err != nil {
 			wg.Wait()
@@ -441,6 +442,7 @@ func sendWithFaults(
 	drops []plan.DropAction,
 	maxAttempts int,
 	baseBackoff time.Duration,
+	nowFn func() time.Time,
 	sleepFn func(context.Context, time.Duration) error,
 	crashCoord *crashCoordinator,
 ) (provider.DeliveryResult, error) {
@@ -458,10 +460,12 @@ func sendWithFaults(
 			case plan.FaultDropRequest:
 				result.Attempts = append(result.Attempts, provider.Attempt{
 					Number: attemptNum,
+					SentAt: nowFn().UTC(),
 					Err:    "injected drop_request",
 				})
 				lastErr = fmt.Errorf("webhook attempt %d dropped before send (drop_request)", attemptNum)
 			case plan.FaultDropResponse:
+				attemptStart := nowFn().UTC()
 				res, err := singleClient.Send(ctx, rawBody)
 				if len(res.Attempts) > 0 {
 					rec := res.Attempts[0]
@@ -481,6 +485,7 @@ func sendWithFaults(
 					}
 					result.Attempts = append(result.Attempts, provider.Attempt{
 						Number: attemptNum,
+						SentAt: attemptStart,
 						Err:    errMsg,
 					})
 				}
