@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/reebayk/redeliver/engine/internal/config"
+	"github.com/reebayk/redeliver/engine/internal/crash"
 	"github.com/reebayk/redeliver/engine/internal/plan"
 	"github.com/reebayk/redeliver/engine/internal/provider"
 	"github.com/reebayk/redeliver/engine/internal/rules"
@@ -27,6 +28,12 @@ const (
 	maxBodyBytes         = 1 << 20
 )
 
+// CrashOptions configures a single deterministic crash-and-restart boundary for a run.
+type CrashOptions struct {
+	Spec       crash.Spec
+	Controller crash.Controller
+}
+
 // Options configures optional runtime parameters for RunClean and RunPlan.
 // Zero values select package defaults.
 type Options struct {
@@ -35,21 +42,24 @@ type Options struct {
 	SettleTimeout       time.Duration
 	ProviderMaxAttempts int
 	ProviderBaseBackoff time.Duration
+	Crash               *CrashOptions
 	Now                 func() time.Time
 	Sleep               func(context.Context, time.Duration) error
 }
 
 // Result captures the outputs of a single engine run.
 type Result struct {
-	Plan          *plan.Plan                `json:"plan,omitempty"`
-	EventsSent    int                       `json:"events_sent"`
-	Deliveries    []sink.Record             `json:"deliveries"`
-	UniqueEffects []sink.Record             `json:"unique_effects"`
-	SendResults   []provider.DeliveryResult `json:"send_results"`
-	State         json.RawMessage           `json:"state"`
-	RuleResults   []rules.Result            `json:"rule_results,omitempty"`
-	Passed        bool                      `json:"passed"`
-	SinkAddr      string                    `json:"sink_addr"`
+	Plan           *plan.Plan                `json:"plan,omitempty"`
+	EventsSent     int                       `json:"events_sent"`
+	Deliveries     []sink.Record             `json:"deliveries"`
+	UniqueEffects  []sink.Record             `json:"unique_effects"`
+	SendResults    []provider.DeliveryResult `json:"send_results"`
+	State          json.RawMessage           `json:"state"`
+	RuleResults    []rules.Result            `json:"rule_results,omitempty"`
+	Passed         bool                      `json:"passed"`
+	CrashTriggered bool                      `json:"crash_triggered,omitempty"`
+	Restarted      bool                      `json:"restarted,omitempty"`
+	SinkAddr       string                    `json:"sink_addr"`
 }
 
 type fixtureOrder struct {
@@ -97,6 +107,14 @@ func runPlan(ctx context.Context, cfg *config.Config, events []config.Event, sec
 	if opts.ProviderMaxAttempts > 0 && opts.ProviderMaxAttempts < p.MaxAttempts {
 		return nil, fmt.Errorf("provider max attempts (%d) must be >= plan max_attempts (%d)", opts.ProviderMaxAttempts, p.MaxAttempts)
 	}
+	if opts.Crash != nil {
+		if err := opts.Crash.Spec.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid crash spec: %w", err)
+		}
+		if opts.Crash.Controller == nil {
+			return nil, errors.New("crash controller is nil")
+		}
+	}
 
 	rawByID := make(map[string]json.RawMessage, len(events))
 	for _, ev := range events {
@@ -143,6 +161,22 @@ func runPlan(ctx context.Context, cfg *config.Config, events []config.Event, sec
 		return nil, err
 	}
 
+	var crashCoord *crashCoordinator
+	if opts.Crash != nil {
+		crashCoord = &crashCoordinator{
+			sinkSrv:    sinkSrv,
+			ctrl:       opts.Crash.Controller,
+			httpClient: httpClient,
+			healthURL:  cfg.Health,
+		}
+		spec := opts.Crash.Spec
+		if err := sinkSrv.ArmCrash(spec.Effect, spec.OrderID, spec.When, func() error {
+			return opts.Crash.Controller.Kill(ctx)
+		}); err != nil {
+			return nil, fmt.Errorf("arm crash: %w", err)
+		}
+	}
+
 	maxAttempts := opts.ProviderMaxAttempts
 	if maxAttempts <= 0 {
 		maxAttempts = p.MaxAttempts
@@ -170,13 +204,33 @@ func runPlan(ctx context.Context, cfg *config.Config, events []config.Event, sec
 		Sleep:       sleepFn,
 	}
 
-	sendResults, err := executeSchedule(ctx, p.Schedule, rawByID, singleClient, maxAttempts, baseBackoff, sleepFn)
+	sendResults, err := executeSchedule(ctx, p.Schedule, rawByID, singleClient, maxAttempts, baseBackoff, sleepFn, crashCoord)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := waitForSettle(ctx, sinkSrv, settleQuiet, settleTimeout); err != nil {
+	if err := waitForSettle(ctx, sinkSrv, settleQuiet, settleTimeout, crashCoord); err != nil {
 		return nil, err
+	}
+
+	var crashTriggered, restarted bool
+	if crashCoord != nil {
+		fired, crashErr := sinkSrv.CrashStatus()
+		if crashErr != nil {
+			return nil, fmt.Errorf("crash kill failed: %w", crashErr)
+		}
+		if !fired {
+			return nil, fmt.Errorf("armed crash did not trigger (%s %s %s)", opts.Crash.Spec.Effect, opts.Crash.Spec.OrderID, opts.Crash.Spec.When)
+		}
+		crashTriggered = true
+		didRestart, rErr := crashCoord.ensureRestarted(ctx)
+		if rErr != nil {
+			return nil, rErr
+		}
+		if !didRestart {
+			return nil, errors.New("service was not restarted after crash")
+		}
+		restarted = true
 	}
 
 	stateRaw, err := fetchState(ctx, httpClient, cfg.State)
@@ -198,16 +252,72 @@ func runPlan(ctx context.Context, cfg *config.Config, events []config.Event, sec
 	}
 
 	return &Result{
-		Plan:          p,
-		EventsSent:    len(sendResults),
-		Deliveries:    deliveries,
-		UniqueEffects: uniqueEffects,
-		SendResults:   sendResults,
-		State:         stateRaw,
-		RuleResults:   ruleResults,
-		Passed:        passed,
-		SinkAddr:      sinkSrv.Addr(),
+		Plan:           p,
+		EventsSent:     len(sendResults),
+		Deliveries:     deliveries,
+		UniqueEffects:  uniqueEffects,
+		SendResults:    sendResults,
+		State:          stateRaw,
+		RuleResults:    ruleResults,
+		Passed:         passed,
+		CrashTriggered: crashTriggered,
+		Restarted:      restarted,
+		SinkAddr:       sinkSrv.Addr(),
 	}, nil
+}
+
+type crashCoordinator struct {
+	mu         sync.Mutex
+	sinkSrv    *sink.Server
+	ctrl       crash.Controller
+	httpClient *http.Client
+	healthURL  string
+	restarted  bool
+}
+
+func (c *crashCoordinator) ensureRestarted(ctx context.Context) (bool, error) {
+	if c == nil {
+		return false, nil
+	}
+	fired, crashErr := c.sinkSrv.WaitCrashDone(ctx)
+	if crashErr != nil {
+		return false, fmt.Errorf("crash kill failed: %w", crashErr)
+	}
+	if !fired {
+		return false, nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.restarted {
+		return true, nil
+	}
+	if err := c.ctrl.Start(ctx); err != nil {
+		return false, fmt.Errorf("restart service after crash: %w", err)
+	}
+	if err := waitForHealth(ctx, c.httpClient, c.healthURL, 15*time.Second); err != nil {
+		return false, fmt.Errorf("service did not become healthy after restart: %w", err)
+	}
+	c.restarted = true
+	return true, nil
+}
+
+func waitForHealth(ctx context.Context, client *http.Client, healthURL string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		if err := checkHealth(ctx, client, healthURL); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for %q: %w", healthURL, lastErr)
+		}
+		if err := sleepWithContext(ctx, 100*time.Millisecond); err != nil {
+			return err
+		}
+	}
 }
 
 func executeSchedule(
@@ -218,6 +328,7 @@ func executeSchedule(
 	maxAttempts int,
 	baseBackoff time.Duration,
 	sleepFn func(context.Context, time.Duration) error,
+	crashCoord *crashCoordinator,
 ) ([]provider.DeliveryResult, error) {
 	results := make([]provider.DeliveryResult, len(schedule))
 	dispatched := make([]bool, len(schedule))
@@ -267,7 +378,7 @@ func executeSchedule(
 					go func(slot int, st plan.DeliveryStep) {
 						defer groupWG.Done()
 						<-start
-						res, err := sendWithFaults(ctx, singleClient, rawByID[st.EventID], st.Drops, maxAttempts, baseBackoff, sleepFn)
+						res, err := sendWithFaults(ctx, singleClient, rawByID[st.EventID], st.Drops, maxAttempts, baseBackoff, sleepFn, crashCoord)
 						results[slot] = res
 						if err != nil {
 							recordErr(fmt.Errorf("send event %d (%s): %w", slot, st.EventID, err))
@@ -299,7 +410,7 @@ func executeSchedule(
 					recordErr(fmt.Errorf("delay event %d (%s): %w", slot, st.EventID, err))
 					return
 				}
-				res, err := sendWithFaults(ctx, singleClient, rawByID[st.EventID], st.Drops, maxAttempts, baseBackoff, sleepFn)
+				res, err := sendWithFaults(ctx, singleClient, rawByID[st.EventID], st.Drops, maxAttempts, baseBackoff, sleepFn, crashCoord)
 				results[slot] = res
 				if err != nil {
 					recordErr(fmt.Errorf("send event %d (%s): %w", slot, st.EventID, err))
@@ -308,7 +419,7 @@ func executeSchedule(
 			continue
 		}
 
-		res, err := sendWithFaults(ctx, singleClient, rawByID[step.EventID], step.Drops, maxAttempts, baseBackoff, sleepFn)
+		res, err := sendWithFaults(ctx, singleClient, rawByID[step.EventID], step.Drops, maxAttempts, baseBackoff, sleepFn, crashCoord)
 		results[i] = res
 		if err != nil {
 			wg.Wait()
@@ -331,6 +442,7 @@ func sendWithFaults(
 	maxAttempts int,
 	baseBackoff time.Duration,
 	sleepFn func(context.Context, time.Duration) error,
+	crashCoord *crashCoordinator,
 ) (provider.DeliveryResult, error) {
 	dropByAttempt := make(map[int]string, len(drops))
 	for _, d := range drops {
@@ -374,6 +486,11 @@ func sendWithFaults(
 				}
 				if err != nil {
 					lastErr = fmt.Errorf("webhook attempt %d (drop_response) failed: %w", attemptNum, err)
+					if crashCoord != nil {
+						if _, rErr := crashCoord.ensureRestarted(ctx); rErr != nil {
+							return result, rErr
+						}
+					}
 				} else {
 					lastErr = fmt.Errorf("webhook attempt %d response dropped (drop_response)", attemptNum)
 				}
@@ -399,6 +516,13 @@ func sendWithFaults(
 			return result, nil
 		}
 		lastErr = err
+		// If a crash was triggered mid-request (e.g. buggy handler killed while waiting on sink),
+		// restart and wait for /health before retrying.
+		if crashCoord != nil {
+			if _, rErr := crashCoord.ensureRestarted(ctx); rErr != nil {
+				return result, rErr
+			}
+		}
 		// Non-429 4xx responses are not retryable.
 		if res.StatusCode >= 400 && res.StatusCode < 500 && res.StatusCode != http.StatusTooManyRequests {
 			return result, lastErr
@@ -496,15 +620,27 @@ func fetchState(ctx context.Context, client *http.Client, stateURL string) (json
 	return json.RawMessage(bytes.TrimSpace(body)), nil
 }
 
-func waitForSettle(ctx context.Context, s *sink.Server, quiet, timeout time.Duration) error {
+func waitForSettle(ctx context.Context, s *sink.Server, quiet, timeout time.Duration, crashCoord *crashCoordinator) error {
 	deadline := time.Now().Add(timeout)
 	lastCount := len(s.Deliveries())
 	lastChange := time.Now()
+	restartedSeen := false
 
 	ticker := time.NewTicker(defaultPollInterval)
 	defer ticker.Stop()
 
 	for {
+		if crashCoord != nil && !restartedSeen {
+			didRestart, err := crashCoord.ensureRestarted(ctx)
+			if err != nil {
+				return err
+			}
+			if didRestart {
+				restartedSeen = true
+				lastChange = time.Now()
+				deadline = time.Now().Add(timeout)
+			}
+		}
 		if time.Since(lastChange) >= quiet || time.Now().After(deadline) {
 			return nil
 		}

@@ -34,7 +34,7 @@ Phases 0-3 secure the course marks. Do not start crash injection before Phase 3 
 - [x] T4.5 (B) Add the reliability job to CI. Done when: both modes behave as expected on a PR.
 
 ## Phase 5: crash and shrink (week 4-5)
-- [ ] T5.1 (C) Crash before/after effect via docker compose. Done when: buggy ships twice, fixed does not.
+- [x] T5.1 (C) Crash before/after effect via docker compose. Done when: buggy ships twice, fixed does not.
 - [ ] T5.2 (C) ddmin shrinking and replay. Done when: a noisy failure shrinks and replays from failure.json.
 
 ## Phase 6: report and demo (week 5)

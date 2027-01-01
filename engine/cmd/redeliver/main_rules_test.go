@@ -190,4 +190,34 @@ rules:
 			t.Fatalf("exit code = %d, want 2", code)
 		}
 	})
+
+	t.Run("rejects --compose-file without --crash-effect", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		t.Setenv("WEBHOOK_SECRET", testSecret)
+		cfgPath := writeCfg(t, srv.URL, pickFreePortAddr(t))
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"run", "-c", cfgPath, "--compose-file", "compose.yml"}, &stdout, &stderr)
+		if code != exitSetup || !strings.Contains(stderr.String(), "crash config error:") {
+			t.Fatalf("code=%d stderr=%q, want 2 and crash config error", code, stderr.String())
+		}
+	})
+
+	t.Run("rejects --compose-project without --crash-effect", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		t.Setenv("WEBHOOK_SECRET", testSecret)
+		cfgPath := writeCfg(t, srv.URL, pickFreePortAddr(t))
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"run", "-c", cfgPath, "--compose-project", "proj"}, &stdout, &stderr)
+		if code != exitSetup || !strings.Contains(stderr.String(), "crash config error:") {
+			t.Fatalf("code=%d stderr=%q, want 2 and crash config error", code, stderr.String())
+		}
+	})
 }

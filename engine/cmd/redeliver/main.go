@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/reebayk/redeliver/engine/internal/config"
+	"github.com/reebayk/redeliver/engine/internal/crash"
 	"github.com/reebayk/redeliver/engine/internal/plan"
 	"github.com/reebayk/redeliver/engine/internal/rules"
 	"github.com/reebayk/redeliver/engine/internal/runner"
@@ -49,6 +50,11 @@ func runCmd(args []string, stdout, stderr io.Writer) int {
 	runs := fs.Int("runs", 1, "number of seeded runs to execute")
 	seed := fs.Int64("seed", 1, "starting RNG seed for deterministic fault injection")
 	faults := fs.Bool("faults", false, "enable deterministic fault injection using the default profile")
+	crashEffect := fs.String("crash-effect", "", "effect to crash on (shipment or receipt_email)")
+	crashOrder := fs.String("crash-order", "", "order_id to crash on when --crash-effect is set")
+	crashWhen := fs.String("crash-when", "", "crash phase (before or after) when --crash-effect is set")
+	composeFile := fs.String("compose-file", "", "optional docker compose file path for crash control")
+	composeProject := fs.String("compose-project", "", "optional docker compose project name for crash control")
 
 	if err := fs.Parse(args); err != nil {
 		return exitSetup
@@ -99,11 +105,32 @@ func runCmd(args []string, stdout, stderr io.Writer) int {
 		return exitSetup
 	}
 
+	var crashOpts *runner.CrashOptions
+	if *crashEffect != "" || *crashOrder != "" || *crashWhen != "" || *composeFile != "" || *composeProject != "" {
+		spec := crash.Spec{
+			Effect:  *crashEffect,
+			OrderID: *crashOrder,
+			When:    *crashWhen,
+		}
+		if err := spec.Validate(); err != nil {
+			fmt.Fprintf(stderr, "crash config error: %v\n", err)
+			return exitSetup
+		}
+		crashOpts = &runner.CrashOptions{
+			Spec: spec,
+			Controller: &crash.ComposeController{
+				Service:     cfg.CrashService,
+				ComposeFile: *composeFile,
+				Project:     *composeProject,
+			},
+		}
+	}
+
 	if !useFaults {
 		ctx, cancel := context.WithTimeout(context.Background(), defaultRunTimeout)
 		defer cancel()
 
-		res, err := runner.RunClean(ctx, cfg, events, secret, runner.Options{})
+		res, err := runner.RunClean(ctx, cfg, events, secret, runner.Options{Crash: crashOpts})
 		if err != nil {
 			fmt.Fprintf(stderr, "run error: %v\n", err)
 			return exitSetup
@@ -128,7 +155,7 @@ func runCmd(args []string, stdout, stderr io.Writer) int {
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), defaultRunTimeout)
-		res, err := runner.RunPlan(ctx, cfg, events, secret, p, runner.Options{})
+		res, err := runner.RunPlan(ctx, cfg, events, secret, p, runner.Options{Crash: crashOpts})
 		cancel()
 		if err != nil {
 			fmt.Fprintf(stderr, "run error (seed=%d): %v\n", runSeed, err)
