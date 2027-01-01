@@ -91,3 +91,161 @@ jobs:
 
       - name: Build store image
         run: docker build -f apps/store/Dockerfile -t redeliver-store:ci .
+
+  engine:
+    name: Engine (fmt, vet, test, race, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: engine/go.mod
+          cache-dependency-path: engine/go.sum
+
+      - name: Check Go formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run tests
+        run: go test -count=1 ./...
+
+      - name: Run tests with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Build
+        run: go build ./...
+
+  reliability:
+    name: Reliability (fixed=0, buggy=1)
+    runs-on: ubuntu-latest
+    needs: [store, engine]
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: store
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: store
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U store -d store"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: apps/store/package-lock.json
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: engine/go.mod
+          cache-dependency-path: engine/go.sum
+
+      - name: Install and build store
+        working-directory: apps/store
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Redeliver engine binary
+        working-directory: engine
+        run: go build -o "$RUNNER_TEMP/redeliver" ./cmd/redeliver
+
+      - name: Run reliability check (fixed mode must exit 0)
+        env:
+          DATABASE_URL: postgres://store:ci-only@127.0.0.1:5432/store
+          WEBHOOK_SECRET: ci-reliability-secret
+          HANDLER_MODE: fixed
+          TEST_HOOKS: "true"
+          EFFECT_URL: http://127.0.0.1:4400/effects
+          PORT: "3000"
+        run: |
+          node apps/store/dist/server.js >"$RUNNER_TEMP/store-fixed.log" 2>&1 &
+          store_pid=$!
+          trap 'kill "$store_pid" 2>/dev/null || true; wait "$store_pid" 2>/dev/null || true' EXIT
+
+          ready=0
+          for _ in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 0.25
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "Fixed store failed to become healthy"
+            cat "$RUNNER_TEMP/store-fixed.log"
+            exit 1
+          fi
+
+          set +e
+          "$RUNNER_TEMP/redeliver" run -c examples/redeliver.yaml --seed 1 --runs 20
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ]; then
+            echo "Expected exit code 0 for fixed handler, got $code"
+            cat "$RUNNER_TEMP/store-fixed.log"
+            exit 1
+          fi
+          echo "Verified: fixed handler passed reliability rules (exit 0)"
+
+      - name: Run reliability check (buggy mode must exit 1)
+        env:
+          DATABASE_URL: postgres://store:ci-only@127.0.0.1:5432/store
+          WEBHOOK_SECRET: ci-reliability-secret
+          HANDLER_MODE: buggy
+          TEST_HOOKS: "true"
+          EFFECT_URL: http://127.0.0.1:4400/effects
+          PORT: "3000"
+        run: |
+          node apps/store/dist/server.js >"$RUNNER_TEMP/store-buggy.log" 2>&1 &
+          store_pid=$!
+          trap 'kill "$store_pid" 2>/dev/null || true; wait "$store_pid" 2>/dev/null || true' EXIT
+
+          ready=0
+          for _ in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 0.25
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "Buggy store failed to become healthy"
+            cat "$RUNNER_TEMP/store-buggy.log"
+            exit 1
+          fi
+
+          set +e
+          "$RUNNER_TEMP/redeliver" run -c examples/redeliver.yaml --seed 1 --runs 20
+          code=$?
+          set -e
+          if [ "$code" -ne 1 ]; then
+            echo "Expected exit code 1 for buggy handler, got $code"
+            cat "$RUNNER_TEMP/store-buggy.log"
+            exit 1
+          fi
+          echo "Verified: buggy handler failed reliability rules as expected (exit 1)"
