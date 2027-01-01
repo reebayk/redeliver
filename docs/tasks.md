@@ -28,7 +28,7 @@ Phases 0-3 secure the course marks. Do not start crash injection before Phase 3 
 
 ## Phase 4: engine core (week 2-4, in parallel)
 - [x] T4.1 (C) Config loader and event file. Done when: bad config exits 2 with a clear message.
-- [ ] T4.2 (C) Signed sender with retries, and the sink with idempotency keys. Done when: a clean run passes.
+- [x] T4.2 (C) Signed sender with retries, and the sink with idempotency keys. Done when: a clean run passes.
 - [ ] T4.3 (C) Seeded plan generator with duplicate, delay, drops. Done when: same seed gives identical JSON.
 - [ ] T4.4 (C) Three rule types and exit codes. Done when: buggy exits 1, fixed exits 0.
 - [ ] T4.5 (B) Add the reliability job to CI. Done when: both modes behave as expected on a PR.

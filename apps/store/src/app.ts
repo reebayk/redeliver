@@ -6,10 +6,11 @@ import { handleFixed, startOutboxWorker, type SendEffectWithKey } from './fixed.
 import { sign, verify } from './signature.js';
 
 export type HandlerMode = 'buggy' | 'fixed';
-export type Config = { secret: string; effectUrl?: string; selfUrl: string; handlerMode?: HandlerMode };
+export type Config = { secret: string; effectUrl?: string; selfUrl: string; handlerMode?: HandlerMode; testHooks?: boolean };
 
 export function buildApp(db: pg.Pool, config: Config) {
   const handlerMode: HandlerMode = config.handlerMode ?? 'buggy';
+  const testHooks = config.testHooks ?? false;
   const app = Fastify({ logger: true });
 
   // Signatures are checked against the exact bytes received, so keep the raw body.
@@ -116,6 +117,73 @@ export function buildApp(db: pg.Pool, config: Config) {
     }
     return { received: true };
   });
+
+  // Test-only hooks for the Redeliver engine. Never registered unless TEST_HOOKS=true.
+  if (testHooks) {
+    type FixtureOrder = { id: string; total_cents: number };
+    app.post<{ Body?: { orders?: FixtureOrder[] } }>('/__test__/reset', {
+      schema: {
+        body: {
+          type: 'object',
+          properties: {
+            orders: {
+              type: 'array',
+              maxItems: 100,
+              items: {
+                type: 'object',
+                required: ['id', 'total_cents'],
+                properties: {
+                  id: { type: 'string', minLength: 1, maxLength: 128 },
+                  total_cents: { type: 'integer', minimum: 1, maximum: 2147483647 },
+                },
+              },
+            },
+          },
+        },
+      },
+    }, async (req) => {
+      const fixtureOrders = req.body?.orders ?? [];
+      let insertedOrders = 0;
+      const client = await db.connect();
+      try {
+        await client.query('BEGIN');
+        // Preserve the products catalog; clear only mutable test state.
+        await client.query('DELETE FROM outbox');
+        await client.query('DELETE FROM processed_events');
+        await client.query('DELETE FROM order_items');
+        await client.query('DELETE FROM orders');
+        for (const o of fixtureOrders) {
+          const res = await client.query(
+            "INSERT INTO orders (id, status, total_cents) VALUES ($1, 'pending', $2) ON CONFLICT (id) DO NOTHING",
+            [o.id, o.total_cents],
+          );
+          insertedOrders += res.rowCount ?? 0;
+        }
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+      return { ok: true, orders: insertedOrders };
+    });
+
+    app.get('/__test__/state', async () => {
+      const [ordersRes, eventsRes, outboxRes] = await Promise.all([
+        db.query<{ id: string; status: string; total_cents: number }>('SELECT id, status, total_cents FROM orders ORDER BY id'),
+        db.query<{ event_id: string }>('SELECT event_id FROM processed_events ORDER BY event_id'),
+        db.query<{ order_id: string; kind: string; status: string }>('SELECT order_id, kind, status FROM outbox ORDER BY id'),
+      ]);
+      const orders: Record<string, { id: string; status: string; total_cents: number }> = {};
+      for (const row of ordersRes.rows) orders[row.id] = row;
+      return {
+        orders,
+        processed_events: eventsRes.rows.map((r) => r.event_id),
+        outbox: outboxRes.rows,
+      };
+    });
+  }
 
   return app;
 }
