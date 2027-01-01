@@ -1,0 +1,100 @@
+# Local-only dual-store demo environment for Redeliver.
+# Runs completely isolated BUGGY and FIXED stores with separate PostgreSQL
+# instances, databases, named volumes, and bridge networks.
+# Do NOT expose these ports publicly; TEST_HOOKS is enabled for local demo runs only.
+name: redeliver-demo
+
+services:
+  db-buggy:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: store
+      POSTGRES_PASSWORD: local-only
+      POSTGRES_DB: store_buggy
+    volumes:
+      - pgdata_buggy:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U store -d store_buggy"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks:
+      - buggy_net
+
+  store-buggy:
+    build:
+      context: ..
+      dockerfile: apps/store/Dockerfile
+    environment:
+      DATABASE_URL: postgres://store:local-only@db-buggy:5432/store_buggy
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-local-only-secret}
+      HANDLER_MODE: buggy
+      TEST_HOOKS: "true"
+      EFFECT_URL: ${EFFECT_URL:-http://host.docker.internal:4400/effects}
+    ports:
+      - "127.0.0.1:3000:3000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      db-buggy:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    networks:
+      - buggy_net
+
+  db-fixed:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: store
+      POSTGRES_PASSWORD: local-only
+      POSTGRES_DB: store_fixed
+    volumes:
+      - pgdata_fixed:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U store -d store_fixed"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks:
+      - fixed_net
+
+  store-fixed:
+    build:
+      context: ..
+      dockerfile: apps/store/Dockerfile
+    environment:
+      DATABASE_URL: postgres://store:local-only@db-fixed:5432/store_fixed
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-local-only-secret}
+      HANDLER_MODE: fixed
+      TEST_HOOKS: "true"
+      EFFECT_URL: ${EFFECT_URL:-http://host.docker.internal:4400/effects}
+    ports:
+      - "127.0.0.1:3001:3000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      db-fixed:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    networks:
+      - fixed_net
+
+networks:
+  buggy_net:
+    driver: bridge
+  fixed_net:
+    driver: bridge
+
+volumes:
+  pgdata_buggy:
+  pgdata_fixed:

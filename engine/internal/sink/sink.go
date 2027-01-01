@@ -59,6 +59,7 @@ type Server struct {
 
 	listener   net.Listener
 	httpServer *http.Server
+	serveDone  chan struct{}
 }
 
 // NewServer creates an unstarted sink server. Call Start to bind and serve.
@@ -87,7 +88,10 @@ func (s *Server) Start(addr string) error {
 		return fmt.Errorf("listen sink on %q: %w", addr, err)
 	}
 	s.listener = ln
+	done := make(chan struct{})
+	s.serveDone = done
 	go func() {
+		defer close(done)
 		if err := s.httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			// Server stops cleanly on Close; unexpected runtime errors surface to callers via failed HTTP calls.
 		}
@@ -110,6 +114,13 @@ func (s *Server) Close(ctx context.Context) error {
 	}
 	if err := s.httpServer.Shutdown(ctx); err != nil {
 		return fmt.Errorf("shutdown sink: %w", err)
+	}
+	if s.serveDone != nil {
+		select {
+		case <-s.serveDone:
+		case <-ctx.Done():
+			return fmt.Errorf("wait sink shutdown: %w", ctx.Err())
+		}
 	}
 	return nil
 }
