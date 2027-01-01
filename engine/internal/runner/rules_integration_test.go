@@ -511,7 +511,7 @@ func TestRunPlanValidationAndDropResponsePreservesError(t *testing.T) {
 			Secret:      "s",
 			MaxAttempts: 1,
 		}
-		res, err := sendWithFaults(context.Background(), client, events[0].Raw, dropPlan.Schedule[0].Drops, 2, time.Millisecond, func(context.Context, time.Duration) error { return nil })
+		res, err := sendWithFaults(context.Background(), client, events[0].Raw, dropPlan.Schedule[0].Drops, 2, time.Millisecond, func(context.Context, time.Duration) error { return nil }, nil)
 		if err == nil {
 			t.Fatal("expected error from 401")
 		}

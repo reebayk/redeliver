@@ -47,6 +47,16 @@ type Server struct {
 	deliveries []Record
 	unique     []Record
 
+	crashArmed    bool
+	crashInFlight bool
+	crashDone     chan struct{}
+	crashEffect   string
+	crashOrderID  string
+	crashWhen     string
+	crashFired    bool
+	crashErr      error
+	crashTrigger  func() error
+
 	listener   net.Listener
 	httpServer *http.Server
 }
@@ -104,13 +114,78 @@ func (s *Server) Close(ctx context.Context) error {
 	return nil
 }
 
-// Reset clears recorded deliveries and seen idempotency keys.
+// Reset clears recorded deliveries, seen idempotency keys, and crash state.
 func (s *Server) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.seen = make(map[dedupKey]string)
 	s.deliveries = nil
 	s.unique = nil
+	s.crashArmed = false
+	s.crashInFlight = false
+	s.crashDone = nil
+	s.crashEffect = ""
+	s.crashOrderID = ""
+	s.crashWhen = ""
+	s.crashFired = false
+	s.crashErr = nil
+	s.crashTrigger = nil
+}
+
+// ArmCrash arms a one-shot crash trigger matching (effect, orderID) either "before"
+// or "after" recording the effect. When triggered, the sink runs trigger() and aborts
+// the HTTP connection without sending an HTTP 200 response.
+func (s *Server) ArmCrash(effect, orderID, when string, trigger func() error) error {
+	if effect != EffectShipment && effect != EffectReceiptEmail {
+		return fmt.Errorf("invalid crash effect %q", effect)
+	}
+	if strings.TrimSpace(orderID) == "" {
+		return errors.New("crash order_id is empty")
+	}
+	if when != "before" && when != "after" {
+		return fmt.Errorf("invalid crash phase %q (expected \"before\" or \"after\")", when)
+	}
+	if trigger == nil {
+		return errors.New("crash trigger is nil")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.crashArmed = true
+	s.crashInFlight = false
+	s.crashDone = nil
+	s.crashEffect = effect
+	s.crashOrderID = orderID
+	s.crashWhen = when
+	s.crashFired = false
+	s.crashErr = nil
+	s.crashTrigger = trigger
+	return nil
+}
+
+// CrashStatus reports whether the armed crash trigger has fired and any error it returned.
+func (s *Server) CrashStatus() (fired bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.crashFired, s.crashErr
+}
+
+// WaitCrashDone blocks if a crash trigger is currently executing, then returns whether
+// it fired and any error it returned.
+func (s *Server) WaitCrashDone(ctx context.Context) (fired bool, err error) {
+	s.mu.Lock()
+	if s.crashInFlight && s.crashDone != nil {
+		done := s.crashDone
+		s.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+		s.mu.Lock()
+	}
+	fired, err = s.crashFired, s.crashErr
+	s.mu.Unlock()
+	return fired, err
 }
 
 // Deliveries returns a copy of every HTTP request recorded (including duplicates).
@@ -161,6 +236,33 @@ func (s *Server) handleEffect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	var (
+		fireCrash bool
+		trigger   func() error
+		doneCh    chan struct{}
+	)
+	if s.crashArmed && s.crashEffect == effect && s.crashOrderID == payload.OrderID && s.crashWhen == "before" {
+		s.crashArmed = false
+		s.crashInFlight = true
+		doneCh = make(chan struct{})
+		s.crashDone = doneCh
+		fireCrash = true
+		trigger = s.crashTrigger
+		s.mu.Unlock()
+		var err error
+		if trigger != nil {
+			err = trigger()
+		}
+		s.mu.Lock()
+		s.crashErr = err
+		s.crashFired = true
+		s.crashInFlight = false
+		close(doneCh)
+		s.mu.Unlock()
+		abortConn(w)
+		return
+	}
+
 	var dup bool
 	if key != "" {
 		dk := dedupKey{effect: effect, key: key}
@@ -188,12 +290,44 @@ func (s *Server) handleEffect(w http.ResponseWriter, r *http.Request) {
 	if !dup {
 		s.unique = append(s.unique, rec)
 	}
+	if s.crashArmed && s.crashEffect == effect && s.crashOrderID == payload.OrderID && s.crashWhen == "after" {
+		s.crashArmed = false
+		s.crashInFlight = true
+		doneCh = make(chan struct{})
+		s.crashDone = doneCh
+		fireCrash = true
+		trigger = s.crashTrigger
+	}
 	s.mu.Unlock()
+
+	if fireCrash {
+		var err error
+		if trigger != nil {
+			err = trigger()
+		}
+		s.mu.Lock()
+		s.crashErr = err
+		s.crashFired = true
+		s.crashInFlight = false
+		close(doneCh)
+		s.mu.Unlock()
+		abortConn(w)
+		return
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
 		"deduplicated": dup,
 	})
+}
+
+func abortConn(w http.ResponseWriter) {
+	if hj, ok := w.(http.Hijacker); ok {
+		if conn, _, err := hj.Hijack(); err == nil {
+			_ = conn.Close()
+			return
+		}
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
