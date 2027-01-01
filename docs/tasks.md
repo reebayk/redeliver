@@ -39,7 +39,7 @@ Phases 0-3 secure the course marks. Do not start crash injection before Phase 3 
 
 ## Phase 6: report and demo (week 5)
 - [ ] T6.1 (D) Offline HTML timeline. Done when: a non-team member can explain the bug from it.
-- [ ] T6.2 (C+D) serve-demo and the "Break it" page, with a separate demo-store. Done when: live, rate limited, rejects any input but the preset ID.
+- [ ] T6.2 (C+D) serve-demo and the "Break it" page, with a separate demo-store. Done when: live, rate limited, rejects any input but the preset ID. (Local demo API, isolated dual-store Compose, and `/demo` dashboard verified & merged via PR #18/#19; public hosting pending T3.1/T3.2.)
 - [ ] T6.3 (C) Measure targets; record real numbers. Done when: numbers are in README.
 
 ## Phase 7: submit (week 6)

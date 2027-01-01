@@ -1,0 +1,5 @@
+﻿NAME                           IMAGE                        COMMAND                  SERVICE       CREATED             STATUS                       PORTS
+redeliver-demo-db-buggy-1      postgres:17-alpine           "docker-entrypoint.s…"   db-buggy      About an hour ago   Up About an hour (healthy)   5432/tcp
+redeliver-demo-db-fixed-1      postgres:17-alpine           "docker-entrypoint.s…"   db-fixed      About an hour ago   Up About an hour (healthy)   5432/tcp
+redeliver-demo-store-buggy-1   redeliver-demo-store-buggy   "docker-entrypoint.s…"   store-buggy   About an hour ago   Up About an hour (healthy)   127.0.0.1:3000->3000/tcp
+redeliver-demo-store-fixed-1   redeliver-demo-store-fixed   "docker-entrypoint.s…"   store-fixed   About an hour ago   Up About an hour (healthy)   127.0.0.1:3001->3000/tcp
