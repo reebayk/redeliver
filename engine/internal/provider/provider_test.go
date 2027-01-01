@@ -31,7 +31,7 @@ func TestSignMatchesContract(t *testing.T) {
 func TestSendSuccessPreservesRawBytesAndHeaders(t *testing.T) {
 	raw := []byte(`{"id":"evt_1",  "type":"payment.succeeded","data":{"order_id":"ord_1","amount_cents":1200}}`)
 	secret := "whsec_123"
-	fixedNow := time.Unix(1700000123, 0).UTC()
+	fixedNow := time.Unix(1700000123, 456789000).UTC()
 
 	var gotBody []byte
 	var gotTS, gotSig, gotCT string
@@ -73,6 +73,12 @@ func TestSendSuccessPreservesRawBytesAndHeaders(t *testing.T) {
 	}
 	if wantSig := Sign(secret, gotTS, raw); gotSig != wantSig {
 		t.Fatalf("X-Signature = %q, want %q", gotSig, wantSig)
+	}
+	if !res.Attempts[0].SentAt.Equal(fixedNow) {
+		t.Fatalf("Attempts[0].SentAt = %v, want %v", res.Attempts[0].SentAt, fixedNow)
+	}
+	if res.Attempts[0].SentAt.Location() != time.UTC {
+		t.Fatalf("Attempts[0].SentAt location = %v, want UTC", res.Attempts[0].SentAt.Location())
 	}
 }
 

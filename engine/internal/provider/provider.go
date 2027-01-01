@@ -32,6 +32,7 @@ func Sign(secret, timestamp string, rawBody []byte) string {
 type Attempt struct {
 	Number     int           `json:"number"`
 	Timestamp  string        `json:"timestamp"`
+	SentAt     time.Time     `json:"sent_at,omitzero"`
 	StatusCode int           `json:"status_code,omitempty"`
 	Duration   time.Duration `json:"duration"`
 	Err        string        `json:"error,omitempty"`
@@ -89,7 +90,8 @@ func (c *Client) Send(ctx context.Context, rawBody []byte) (DeliveryResult, erro
 	var lastErr error
 
 	for attemptNum := 1; attemptNum <= maxAttempts; attemptNum++ {
-		ts := strconv.FormatInt(nowFn().UTC().Unix(), 10)
+		sentAt := nowFn().UTC()
+		ts := strconv.FormatInt(sentAt.Unix(), 10)
 		sig := Sign(c.Secret, ts, rawBody)
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Target, bytes.NewReader(rawBody))
@@ -107,6 +109,7 @@ func (c *Client) Send(ctx context.Context, rawBody []byte) (DeliveryResult, erro
 		rec := Attempt{
 			Number:    attemptNum,
 			Timestamp: ts,
+			SentAt:    sentAt,
 			Duration:  elapsed,
 		}
 

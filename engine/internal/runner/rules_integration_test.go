@@ -511,12 +511,45 @@ func TestRunPlanValidationAndDropResponsePreservesError(t *testing.T) {
 			Secret:      "s",
 			MaxAttempts: 1,
 		}
-		res, err := sendWithFaults(context.Background(), client, events[0].Raw, dropPlan.Schedule[0].Drops, 2, time.Millisecond, func(context.Context, time.Duration) error { return nil }, nil)
+		res, err := sendWithFaults(context.Background(), client, events[0].Raw, dropPlan.Schedule[0].Drops, 2, time.Millisecond, time.Now, func(context.Context, time.Duration) error { return nil }, nil)
 		if err == nil {
 			t.Fatal("expected error from 401")
 		}
+		if res.Attempts[0].SentAt.IsZero() || res.Attempts[0].SentAt.Location() != time.UTC {
+			t.Fatalf("attempt 1 SentAt = %v, want non-zero UTC", res.Attempts[0].SentAt)
+		}
 		if !strings.Contains(res.Attempts[0].Err, "injected drop_response:") || !strings.Contains(res.Attempts[0].Err, "HTTP 401") {
 			t.Fatalf("attempt 1 err = %q, want both drop_response and HTTP 401", res.Attempts[0].Err)
+		}
+	})
+
+	t.Run("drop_request records UTC SentAt with empty Timestamp", func(t *testing.T) {
+		dropAt := time.Date(2027, 1, 1, 12, 0, 0, 250_000_000, time.FixedZone("UTC+5", 5*3600))
+		drops := []plan.DropAction{{Attempt: 1, Type: plan.FaultDropRequest}}
+		client := &provider.Client{
+			Target:      "http://127.0.0.1:1/webhooks/payments",
+			Secret:      "s",
+			MaxAttempts: 1,
+		}
+		res, err := sendWithFaults(context.Background(), client, events[0].Raw, drops, 1, time.Millisecond, func() time.Time { return dropAt }, func(context.Context, time.Duration) error { return nil }, nil)
+		if err == nil {
+			t.Fatal("expected error from drop_request")
+		}
+		if len(res.Attempts) != 1 {
+			t.Fatalf("attempts = %d, want 1", len(res.Attempts))
+		}
+		att := res.Attempts[0]
+		if att.SentAt.IsZero() {
+			t.Fatal("attempt 1 SentAt is zero, want non-zero UTC timestamp")
+		}
+		if att.SentAt.Location() != time.UTC {
+			t.Fatalf("attempt 1 SentAt location = %v, want UTC", att.SentAt.Location())
+		}
+		if !att.SentAt.Equal(dropAt) {
+			t.Fatalf("attempt 1 SentAt = %v, want %v", att.SentAt, dropAt)
+		}
+		if att.Timestamp != "" {
+			t.Fatalf("attempt 1 Timestamp = %q, want empty for unsent drop_request", att.Timestamp)
 		}
 	})
 }

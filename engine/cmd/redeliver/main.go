@@ -2,15 +2,22 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/reebayk/redeliver/engine/internal/config"
 	"github.com/reebayk/redeliver/engine/internal/crash"
+	"github.com/reebayk/redeliver/engine/internal/demo"
 	"github.com/reebayk/redeliver/engine/internal/plan"
 	"github.com/reebayk/redeliver/engine/internal/rules"
 	"github.com/reebayk/redeliver/engine/internal/runner"
@@ -31,7 +38,7 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "error: usage: redeliver <run|replay> -c <config.yaml> ...")
+		fmt.Fprintln(stderr, "error: usage: redeliver <run|replay|serve-demo> ...")
 		return exitSetup
 	}
 
@@ -40,8 +47,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runCmd(args[1:], stdout, stderr)
 	case "replay":
 		return replayCmd(args[1:], stdout, stderr)
+	case "serve-demo":
+		return serveDemoCmd(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "error: unknown command %q (usage: redeliver <run|replay> -c <config.yaml> ...)\n", args[0])
+		fmt.Fprintf(stderr, "error: unknown command %q (usage: redeliver <run|replay|serve-demo> ...)\n", args[0])
 		return exitSetup
 	}
 }
@@ -353,6 +362,138 @@ func replayCmd(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "replay ok: no reliability violation reproduced (seed=%d faults=%d)\n",
 		art.Seed, len(art.MinimizedPlan.Faults))
 	return exitOK
+}
+
+func serveDemoCmd(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("serve-demo", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	listenAddr := fs.String("listen", "127.0.0.1:8090", "HTTP listen address for demo API")
+	buggyConfigPath := fs.String("buggy-config", "", "path to redeliver.yaml for the buggy store preset")
+	fixedConfigPath := fs.String("fixed-config", "", "path to redeliver.yaml for the fixed store preset")
+	seed := fs.Int64("seed", demo.DefaultSeed, "deterministic RNG seed used for demo runs")
+	cooldown := fs.Duration("cooldown", demo.DefaultCooldown, "cooldown between demo runs")
+
+	if err := fs.Parse(args); err != nil {
+		return exitSetup
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(stderr, "error: unexpected arguments: %v\n", fs.Args())
+		return exitSetup
+	}
+	if *buggyConfigPath == "" {
+		fmt.Fprintln(stderr, "error: missing required flag --buggy-config <path>")
+		return exitSetup
+	}
+	if *fixedConfigPath == "" {
+		fmt.Fprintln(stderr, "error: missing required flag --fixed-config <path>")
+		return exitSetup
+	}
+	if *cooldown <= 0 {
+		fmt.Fprintf(stderr, "error: --cooldown must be > 0, got %s\n", *cooldown)
+		return exitSetup
+	}
+
+	buggyPreset, err := loadPresetConfig(*buggyConfigPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "buggy preset error: %v\n", err)
+		return exitSetup
+	}
+	fixedPreset, err := loadPresetConfig(*fixedConfigPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "fixed preset error: %v\n", err)
+		return exitSetup
+	}
+	if buggyTarget, fixedTarget := normalizeTargetURL(buggyPreset.Config.Target), normalizeTargetURL(fixedPreset.Config.Target); buggyTarget == fixedTarget {
+		fmt.Fprintf(stderr, "config error: --buggy-config and --fixed-config must use distinct target URLs (both resolve to %q)\n", buggyTarget)
+		return exitSetup
+	}
+
+	demoSrv, err := demo.NewServer(buggyPreset, fixedPreset)
+	if err != nil {
+		fmt.Fprintf(stderr, "demo server error: %v\n", err)
+		return exitSetup
+	}
+	demoSrv.Seed = *seed
+	demoSrv.Cooldown = *cooldown
+	demoSrv.Logf = func(format string, args ...any) {
+		fmt.Fprintf(stderr, format+"\n", args...)
+	}
+
+	ln, err := net.Listen("tcp", *listenAddr)
+	if err != nil {
+		fmt.Fprintf(stderr, "listen error: %v\n", err)
+		return exitSetup
+	}
+
+	httpSrv := &http.Server{
+		Handler:           demoSrv.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      demo.DefaultRunTimeout + 10*time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	serveErr := make(chan error, 1)
+	go func() {
+		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
+		}
+		close(serveErr)
+	}()
+
+	fmt.Fprintf(stdout, "demo server listening on http://%s (seed=%d cooldown=%s)\n", ln.Addr().String(), *seed, *cooldown)
+
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			fmt.Fprintf(stderr, "demo server failed: %v\n", err)
+			return exitSetup
+		}
+		return exitOK
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			fmt.Fprintf(stderr, "demo server shutdown error: %v\n", err)
+			return exitSetup
+		}
+		return exitOK
+	}
+}
+
+func loadPresetConfig(configPath string) (demo.PresetConfig, error) {
+	cfg, err := config.LoadConfig(configPath)
+	if err != nil {
+		return demo.PresetConfig{}, fmt.Errorf("config error: %w", err)
+	}
+	events, err := config.LoadEvents(cfg.Events)
+	if err != nil {
+		return demo.PresetConfig{}, fmt.Errorf("events error: %w", err)
+	}
+	secret := os.Getenv(cfg.SecretEnv)
+	if strings.TrimSpace(secret) == "" {
+		return demo.PresetConfig{}, fmt.Errorf("environment variable %q is not set", cfg.SecretEnv)
+	}
+	return demo.PresetConfig{
+		Config: cfg,
+		Events: events,
+		Secret: secret,
+	}, nil
+}
+
+func normalizeTargetURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimRight(u.Path, "/")
+	return u.String()
 }
 
 func printFailures(w io.Writer, seed int64, results []rules.Result) {
