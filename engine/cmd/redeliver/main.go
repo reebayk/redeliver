@@ -10,11 +10,14 @@ import (
 	"time"
 
 	"github.com/reebayk/redeliver/engine/internal/config"
+	"github.com/reebayk/redeliver/engine/internal/plan"
+	"github.com/reebayk/redeliver/engine/internal/rules"
 	"github.com/reebayk/redeliver/engine/internal/runner"
 )
 
 const (
 	exitOK    = 0
+	exitFail  = 1
 	exitSetup = 2
 
 	defaultRunTimeout = 30 * time.Second
@@ -26,7 +29,7 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "error: usage: redeliver run -c <config.yaml>")
+		fmt.Fprintln(stderr, "error: usage: redeliver run -c <config.yaml> [--runs N] [--seed N] [--faults]")
 		return exitSetup
 	}
 
@@ -34,7 +37,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "run":
 		return runCmd(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "error: unknown command %q (usage: redeliver run -c <config.yaml>)\n", args[0])
+		fmt.Fprintf(stderr, "error: unknown command %q (usage: redeliver run -c <config.yaml> [--runs N] [--seed N] [--faults])\n", args[0])
 		return exitSetup
 	}
 }
@@ -43,6 +46,9 @@ func runCmd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("c", "", "path to redeliver.yaml config file")
+	runs := fs.Int("runs", 1, "number of seeded runs to execute")
+	seed := fs.Int64("seed", 1, "starting RNG seed for deterministic fault injection")
+	faults := fs.Bool("faults", false, "enable deterministic fault injection using the default profile")
 
 	if err := fs.Parse(args); err != nil {
 		return exitSetup
@@ -54,6 +60,25 @@ func runCmd(args []string, stdout, stderr io.Writer) int {
 	if *configPath == "" {
 		fmt.Fprintln(stderr, "error: missing required flag -c <config.yaml>")
 		return exitSetup
+	}
+	if *runs < 1 {
+		fmt.Fprintf(stderr, "error: --runs must be >= 1, got %d\n", *runs)
+		return exitSetup
+	}
+
+	useFaults := *faults
+	faultsExplicit := false
+	seedOrRunsExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "faults":
+			faultsExplicit = true
+		case "runs", "seed":
+			seedOrRunsExplicit = true
+		}
+	})
+	if !faultsExplicit && seedOrRunsExplicit {
+		useFaults = true
 	}
 
 	cfg, err := config.LoadConfig(*configPath)
@@ -74,16 +99,58 @@ func runCmd(args []string, stdout, stderr io.Writer) int {
 		return exitSetup
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), defaultRunTimeout)
-	defer cancel()
+	if !useFaults {
+		ctx, cancel := context.WithTimeout(context.Background(), defaultRunTimeout)
+		defer cancel()
 
-	res, err := runner.RunClean(ctx, cfg, events, secret, runner.Options{})
-	if err != nil {
-		fmt.Fprintf(stderr, "run error: %v\n", err)
-		return exitSetup
+		res, err := runner.RunClean(ctx, cfg, events, secret, runner.Options{})
+		if err != nil {
+			fmt.Fprintf(stderr, "run error: %v\n", err)
+			return exitSetup
+		}
+		if !res.Passed {
+			printFailures(stderr, 0, res.RuleResults)
+			return exitFail
+		}
+		fmt.Fprintf(stdout, "clean run ok: events=%d deliveries=%d unique_effects=%d\n",
+			res.EventsSent, len(res.Deliveries), len(res.UniqueEffects))
+		return exitOK
 	}
 
-	fmt.Fprintf(stdout, "clean run ok: events=%d deliveries=%d unique_effects=%d\n",
-		res.EventsSent, len(res.Deliveries), len(res.UniqueEffects))
+	profile := plan.DefaultProfile()
+	failedRuns := 0
+	for i := 0; i < *runs; i++ {
+		runSeed := *seed + int64(i)
+		p, err := plan.Generate(events, profile, runSeed)
+		if err != nil {
+			fmt.Fprintf(stderr, "plan error (seed=%d): %v\n", runSeed, err)
+			return exitSetup
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), defaultRunTimeout)
+		res, err := runner.RunPlan(ctx, cfg, events, secret, p, runner.Options{})
+		cancel()
+		if err != nil {
+			fmt.Fprintf(stderr, "run error (seed=%d): %v\n", runSeed, err)
+			return exitSetup
+		}
+
+		if !res.Passed {
+			failedRuns++
+			printFailures(stderr, runSeed, res.RuleResults)
+		}
+	}
+
+	if failedRuns > 0 {
+		fmt.Fprintf(stdout, "reliability check FAILED: runs=%d failed=%d start_seed=%d\n", *runs, failedRuns, *seed)
+		return exitFail
+	}
+	fmt.Fprintf(stdout, "reliability check ok: runs=%d passed=%d start_seed=%d\n", *runs, *runs, *seed)
 	return exitOK
+}
+
+func printFailures(w io.Writer, seed int64, results []rules.Result) {
+	for _, r := range rules.Failed(results) {
+		fmt.Fprintf(w, "rule failed (seed=%d rules[%d] %s): %s\n", seed, r.RuleIndex, r.Type, r.Message)
+	}
 }
