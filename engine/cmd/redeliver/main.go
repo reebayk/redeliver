@@ -1,17 +1,23 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/reebayk/redeliver/engine/internal/config"
+	"github.com/reebayk/redeliver/engine/internal/runner"
 )
 
 const (
 	exitOK    = 0
 	exitSetup = 2
+
+	defaultRunTimeout = 30 * time.Second
 )
 
 func main() {
@@ -62,6 +68,22 @@ func runCmd(args []string, stdout, stderr io.Writer) int {
 		return exitSetup
 	}
 
-	fmt.Fprintf(stdout, "config ok: target=%s events=%d rules=%d\n", cfg.Target, len(events), len(cfg.Rules))
+	secret := os.Getenv(cfg.SecretEnv)
+	if strings.TrimSpace(secret) == "" {
+		fmt.Fprintf(stderr, "config error: environment variable %q is not set\n", cfg.SecretEnv)
+		return exitSetup
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultRunTimeout)
+	defer cancel()
+
+	res, err := runner.RunClean(ctx, cfg, events, secret, runner.Options{})
+	if err != nil {
+		fmt.Fprintf(stderr, "run error: %v\n", err)
+		return exitSetup
+	}
+
+	fmt.Fprintf(stdout, "clean run ok: events=%d deliveries=%d unique_effects=%d\n",
+		res.EventsSent, len(res.Deliveries), len(res.UniqueEffects))
 	return exitOK
 }
