@@ -11,6 +11,7 @@
 - T2.1: multi-stage Dockerfile verified (non-root `node`, runs against PostgreSQL 17)
 - T2.2: docker-compose.yml verified with persistent volume `redeliver_pgdata` and healthchecks on both services
 - T2.3: GitHub Actions CI workflow verified green on PR #5 (merge commit `8436035`)
+- T4.1: Go engine config loader, strict `yaml.v3` validation, JSONL event loader, CLI `redeliver run -c <path>` (exit `0` / `2`), and example fixtures (engine execution continues in T4.2–T4.4)
 
 ## In progress / partial
 - T3.1 (planning only): AWS deployment plan documented in `docs/deployment-plan.md`; AWS provisioning deferred due to zero-personal-spend restriction and pending verification/approval
@@ -25,6 +26,7 @@
 
 ## Session log (newest first)
 <!-- date | who | task | what changed | how verified | next -->
+2026-12-30 | Areeba | T4.1 | implemented Go engine config loader (`engine/internal/config`) with strict `gopkg.in/yaml.v3` (`KnownFields(true)`) validation, JSONL event loader (relative path resolved from config directory, original event JSON bytes and ordering preserved), CLI command `redeliver run -c <path>` (exit `0` for valid setup, `2` for setup/configuration errors), and example fixtures (`examples/redeliver.yaml`, `examples/events.jsonl`); Decision #12 recorded | `gofmt -l engine` clean, `go -C engine vet ./...` passed, `go -C engine test ./...` passed (unit + CLI tests), `go -C engine build ./...` passed; `-race` not run locally because CGO is unavailable on Windows (planned for Linux CI in T4.5) | T4.2
 2026-12-30 | Areeba | T3.1 (plan only) | created `docs/deployment-plan.md` documenting architecture, security group (`80`/`443` only), IAM SSM role, provisional encrypted EBS, cost protections, deployment sequence, limitations, and zero-personal-spend restriction; AWS provisioning deferred | documentation-only review (`git diff --check`); no AWS resources created and `T3.1` kept unchecked | T3.2 / T4.1 (or T3.1 provisioning once eligible & approved)
 2026-12-30 | Areeba | T3.3 (partial) | added `fixed.ts` (transactional handler + `FOR UPDATE SKIP LOCKED` outbox worker sending `Idempotency-Key`), wired `HANDLER_MODE=fixed` (default `buggy`), added `test/fixed.test.ts`, set `--no-file-parallelism` in `apps/store/package.json` (`buggy.ts`, deps, migrations unchanged) | `typecheck` passed, `build` passed, 17/17 Vitest tests passed against fresh PostgreSQL 17 (incl. concurrent duplicate, refund-first, concurrent pay/refund race, cancel, retry with mock idempotent sink, signed HTTP refund) | T3.1 (public deployment pending T3.1/T3.2)
 2026-12-28 | Areeba | T2.3 | GitHub Actions CI workflow created (`.github/workflows/ci.yml`); strict `tsc --noEmit` recorded as Decision #11 | PR #5 merged (`8436035`); backend typecheck, all 7 tests, and build passed; frontend typecheck and build passed; Docker image build passed (reported by user) | T3.1
