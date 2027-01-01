@@ -37,6 +37,11 @@ type dedupKey struct {
 
 // Server listens for POST /effects/{shipment|receipt_email} and deduplicates by (effect, Idempotency-Key).
 type Server struct {
+	// AllowMissingKey lets downstream apps that omit Idempotency-Key (such as the
+	// deliberately buggy store mode) record effects without deduplication instead of
+	// returning HTTP 400. Defaults to false for strict sink validation.
+	AllowMissingKey bool
+
 	mu         sync.Mutex
 	seen       map[dedupKey]string
 	deliveries []Record
@@ -139,7 +144,7 @@ func (s *Server) handleEffect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	if key == "" {
+	if key == "" && !s.AllowMissingKey {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing Idempotency-Key header"})
 		return
 	}
@@ -156,14 +161,21 @@ func (s *Server) handleEffect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	dk := dedupKey{effect: effect, key: key}
-	prevOrderID, dup := s.seen[dk]
-	if dup && prevOrderID != payload.OrderID {
-		s.mu.Unlock()
-		writeJSON(w, http.StatusConflict, map[string]string{
-			"error": "Idempotency-Key reused for a different order_id",
-		})
-		return
+	var dup bool
+	if key != "" {
+		dk := dedupKey{effect: effect, key: key}
+		var prevOrderID string
+		prevOrderID, dup = s.seen[dk]
+		if dup && prevOrderID != payload.OrderID {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusConflict, map[string]string{
+				"error": "Idempotency-Key reused for a different order_id",
+			})
+			return
+		}
+		if !dup {
+			s.seen[dk] = payload.OrderID
+		}
 	}
 	rec := Record{
 		Effect:         effect,
@@ -174,7 +186,6 @@ func (s *Server) handleEffect(w http.ResponseWriter, r *http.Request) {
 	}
 	s.deliveries = append(s.deliveries, rec)
 	if !dup {
-		s.seen[dk] = payload.OrderID
 		s.unique = append(s.unique, rec)
 	}
 	s.mu.Unlock()

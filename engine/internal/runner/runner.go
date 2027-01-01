@@ -9,10 +9,13 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/reebayk/redeliver/engine/internal/config"
+	"github.com/reebayk/redeliver/engine/internal/plan"
 	"github.com/reebayk/redeliver/engine/internal/provider"
+	"github.com/reebayk/redeliver/engine/internal/rules"
 	"github.com/reebayk/redeliver/engine/internal/sink"
 )
 
@@ -24,7 +27,7 @@ const (
 	maxBodyBytes         = 1 << 20
 )
 
-// Options configures optional runtime parameters for RunClean.
+// Options configures optional runtime parameters for RunClean and RunPlan.
 // Zero values select package defaults.
 type Options struct {
 	HTTPClient          *http.Client
@@ -36,13 +39,16 @@ type Options struct {
 	Sleep               func(context.Context, time.Duration) error
 }
 
-// Result captures the outputs of a single clean run.
+// Result captures the outputs of a single engine run.
 type Result struct {
+	Plan          *plan.Plan                `json:"plan,omitempty"`
 	EventsSent    int                       `json:"events_sent"`
 	Deliveries    []sink.Record             `json:"deliveries"`
 	UniqueEffects []sink.Record             `json:"unique_effects"`
 	SendResults   []provider.DeliveryResult `json:"send_results"`
 	State         json.RawMessage           `json:"state"`
+	RuleResults   []rules.Result            `json:"rule_results,omitempty"`
+	Passed        bool                      `json:"passed"`
 	SinkAddr      string                    `json:"sink_addr"`
 }
 
@@ -55,10 +61,24 @@ type resetRequest struct {
 	Orders []fixtureOrder `json:"orders"`
 }
 
-// RunClean starts the effect sink, resets the store with fixture orders derived from events,
-// checks store health, sends every event in deterministic order with HMAC signing,
-// waits for effects to settle, and fetches final store state.
+// RunClean runs a zero-fault in-order delivery plan and evaluates configured rules (when present).
 func RunClean(ctx context.Context, cfg *config.Config, events []config.Event, secret string, opts Options) (*Result, error) {
+	p, err := plan.Generate(events, plan.CleanProfile(), 0)
+	if err != nil {
+		return nil, fmt.Errorf("generate clean plan: %w", err)
+	}
+	return runPlan(ctx, cfg, events, secret, p, opts, false)
+}
+
+// RunPlan starts the effect sink, resets the store with fixture orders derived from events,
+// resets the sink to discard any stale effects, checks store health, executes the fault plan,
+// waits for effects to settle, fetches final store state, and evaluates configured rules.
+// Direct RunPlan calls require at least one configured rule in cfg.Rules.
+func RunPlan(ctx context.Context, cfg *config.Config, events []config.Event, secret string, p *plan.Plan, opts Options) (*Result, error) {
+	return runPlan(ctx, cfg, events, secret, p, opts, true)
+}
+
+func runPlan(ctx context.Context, cfg *config.Config, events []config.Event, secret string, p *plan.Plan, opts Options, requireRules bool) (*Result, error) {
 	if cfg == nil {
 		return nil, errors.New("config is nil")
 	}
@@ -67,6 +87,25 @@ func RunClean(ctx context.Context, cfg *config.Config, events []config.Event, se
 	}
 	if strings.TrimSpace(secret) == "" {
 		return nil, errors.New("webhook secret is empty")
+	}
+	if requireRules && len(cfg.Rules) == 0 {
+		return nil, errors.New("config rules list is empty")
+	}
+	if err := p.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid plan: %w", err)
+	}
+	if opts.ProviderMaxAttempts > 0 && opts.ProviderMaxAttempts < p.MaxAttempts {
+		return nil, fmt.Errorf("provider max attempts (%d) must be >= plan max_attempts (%d)", opts.ProviderMaxAttempts, p.MaxAttempts)
+	}
+
+	rawByID := make(map[string]json.RawMessage, len(events))
+	for _, ev := range events {
+		rawByID[ev.ID] = ev.Raw
+	}
+	for _, id := range p.Events {
+		if _, ok := rawByID[id]; !ok {
+			return nil, fmt.Errorf("plan references event %q missing from events file", id)
+		}
 	}
 
 	httpClient := opts.HTTPClient
@@ -83,6 +122,9 @@ func RunClean(ctx context.Context, cfg *config.Config, events []config.Event, se
 	}
 
 	sinkSrv := sink.NewServer()
+	// Allow keyless effects so deliberately buggy apps (which omit Idempotency-Key)
+	// are recorded without deduplication instead of failing with HTTP 400.
+	sinkSrv.AllowMissingKey = true
 	if err := sinkSrv.Start(cfg.Sink); err != nil {
 		return nil, fmt.Errorf("start sink: %w", err)
 	}
@@ -101,23 +143,36 @@ func RunClean(ctx context.Context, cfg *config.Config, events []config.Event, se
 		return nil, err
 	}
 
-	client := &provider.Client{
+	maxAttempts := opts.ProviderMaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = p.MaxAttempts
+	}
+	baseBackoff := opts.ProviderBaseBackoff
+	if baseBackoff <= 0 {
+		baseBackoff = provider.DefaultBaseBackoff
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	sleepFn := opts.Sleep
+	if sleepFn == nil {
+		sleepFn = sleepWithContext
+	}
+
+	singleClient := &provider.Client{
 		Target:      cfg.Target,
 		Secret:      secret,
 		HTTPClient:  httpClient,
-		MaxAttempts: opts.ProviderMaxAttempts,
-		BaseBackoff: opts.ProviderBaseBackoff,
-		Now:         opts.Now,
-		Sleep:       opts.Sleep,
+		MaxAttempts: 1,
+		BaseBackoff: baseBackoff,
+		Now:         nowFn,
+		Sleep:       sleepFn,
 	}
 
-	sendResults := make([]provider.DeliveryResult, 0, len(events))
-	for i, ev := range events {
-		res, err := client.Send(ctx, ev.Raw)
-		if err != nil {
-			return nil, fmt.Errorf("send event %d (%s): %w", i, ev.ID, err)
-		}
-		sendResults = append(sendResults, res)
+	sendResults, err := executeSchedule(ctx, p.Schedule, rawByID, singleClient, maxAttempts, baseBackoff, sleepFn)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := waitForSettle(ctx, sinkSrv, settleQuiet, settleTimeout); err != nil {
@@ -129,14 +184,234 @@ func RunClean(ctx context.Context, cfg *config.Config, events []config.Event, se
 		return nil, err
 	}
 
+	deliveries := sinkSrv.Deliveries()
+	uniqueEffects := sinkSrv.UniqueEffects()
+
+	var ruleResults []rules.Result
+	passed := true
+	if len(cfg.Rules) > 0 {
+		ruleResults, err = rules.Evaluate(cfg.Rules, uniqueEffects, stateRaw)
+		if err != nil {
+			return nil, fmt.Errorf("evaluate rules: %w", err)
+		}
+		passed = rules.AllPassed(ruleResults)
+	}
+
 	return &Result{
-		EventsSent:    len(events),
-		Deliveries:    sinkSrv.Deliveries(),
-		UniqueEffects: sinkSrv.UniqueEffects(),
+		Plan:          p,
+		EventsSent:    len(sendResults),
+		Deliveries:    deliveries,
+		UniqueEffects: uniqueEffects,
 		SendResults:   sendResults,
 		State:         stateRaw,
+		RuleResults:   ruleResults,
+		Passed:        passed,
 		SinkAddr:      sinkSrv.Addr(),
 	}, nil
+}
+
+func executeSchedule(
+	ctx context.Context,
+	schedule []plan.DeliveryStep,
+	rawByID map[string]json.RawMessage,
+	singleClient *provider.Client,
+	maxAttempts int,
+	baseBackoff time.Duration,
+	sleepFn func(context.Context, time.Duration) error,
+) ([]provider.DeliveryResult, error) {
+	results := make([]provider.DeliveryResult, len(schedule))
+	dispatched := make([]bool, len(schedule))
+
+	var (
+		wg    sync.WaitGroup
+		errMu sync.Mutex
+		errs  []error
+	)
+	recordErr := func(err error) {
+		errMu.Lock()
+		errs = append(errs, err)
+		errMu.Unlock()
+	}
+
+	for i, step := range schedule {
+		if dispatched[i] {
+			continue
+		}
+
+		// Concurrent group: release all matching slots simultaneously behind a barrier.
+		if step.ConcurrentGroup != "" {
+			indices := make([]int, 0, 2)
+			delayMS := 0
+			for j := i; j < len(schedule); j++ {
+				if schedule[j].ConcurrentGroup == step.ConcurrentGroup {
+					dispatched[j] = true
+					indices = append(indices, j)
+					if schedule[j].DelayMS > delayMS {
+						delayMS = schedule[j].DelayMS
+					}
+				}
+			}
+
+			launchGroup := func() {
+				if delayMS > 0 {
+					if err := sleepFn(ctx, time.Duration(delayMS)*time.Millisecond); err != nil {
+						recordErr(fmt.Errorf("delay concurrent group %s: %w", step.ConcurrentGroup, err))
+						return
+					}
+				}
+				start := make(chan struct{})
+				var groupWG sync.WaitGroup
+				for _, idx := range indices {
+					s := schedule[idx]
+					groupWG.Add(1)
+					go func(slot int, st plan.DeliveryStep) {
+						defer groupWG.Done()
+						<-start
+						res, err := sendWithFaults(ctx, singleClient, rawByID[st.EventID], st.Drops, maxAttempts, baseBackoff, sleepFn)
+						results[slot] = res
+						if err != nil {
+							recordErr(fmt.Errorf("send event %d (%s): %w", slot, st.EventID, err))
+						}
+					}(idx, s)
+				}
+				close(start)
+				groupWG.Wait()
+			}
+
+			if delayMS > 0 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					launchGroup()
+				}()
+			} else {
+				launchGroup()
+			}
+			continue
+		}
+
+		dispatched[i] = true
+		if step.DelayMS > 0 {
+			wg.Add(1)
+			go func(slot int, st plan.DeliveryStep) {
+				defer wg.Done()
+				if err := sleepFn(ctx, time.Duration(st.DelayMS)*time.Millisecond); err != nil {
+					recordErr(fmt.Errorf("delay event %d (%s): %w", slot, st.EventID, err))
+					return
+				}
+				res, err := sendWithFaults(ctx, singleClient, rawByID[st.EventID], st.Drops, maxAttempts, baseBackoff, sleepFn)
+				results[slot] = res
+				if err != nil {
+					recordErr(fmt.Errorf("send event %d (%s): %w", slot, st.EventID, err))
+				}
+			}(i, step)
+			continue
+		}
+
+		res, err := sendWithFaults(ctx, singleClient, rawByID[step.EventID], step.Drops, maxAttempts, baseBackoff, sleepFn)
+		results[i] = res
+		if err != nil {
+			wg.Wait()
+			return results, fmt.Errorf("send event %d (%s): %w", i, step.EventID, err)
+		}
+	}
+
+	wg.Wait()
+	if len(errs) > 0 {
+		return results, errs[0]
+	}
+	return results, nil
+}
+
+func sendWithFaults(
+	ctx context.Context,
+	singleClient *provider.Client,
+	rawBody []byte,
+	drops []plan.DropAction,
+	maxAttempts int,
+	baseBackoff time.Duration,
+	sleepFn func(context.Context, time.Duration) error,
+) (provider.DeliveryResult, error) {
+	dropByAttempt := make(map[int]string, len(drops))
+	for _, d := range drops {
+		dropByAttempt[d.Attempt] = d.Type
+	}
+
+	var result provider.DeliveryResult
+	var lastErr error
+
+	for attemptNum := 1; attemptNum <= maxAttempts; attemptNum++ {
+		if dropType, hasDrop := dropByAttempt[attemptNum]; hasDrop {
+			switch dropType {
+			case plan.FaultDropRequest:
+				result.Attempts = append(result.Attempts, provider.Attempt{
+					Number: attemptNum,
+					Err:    "injected drop_request",
+				})
+				lastErr = fmt.Errorf("webhook attempt %d dropped before send (drop_request)", attemptNum)
+			case plan.FaultDropResponse:
+				res, err := singleClient.Send(ctx, rawBody)
+				if len(res.Attempts) > 0 {
+					rec := res.Attempts[0]
+					rec.Number = attemptNum
+					if rec.Err != "" {
+						rec.Err = "injected drop_response: " + rec.Err
+					} else if err != nil {
+						rec.Err = "injected drop_response: " + err.Error()
+					} else {
+						rec.Err = "injected drop_response"
+					}
+					result.Attempts = append(result.Attempts, rec)
+				} else {
+					errMsg := "injected drop_response"
+					if err != nil {
+						errMsg = "injected drop_response: " + err.Error()
+					}
+					result.Attempts = append(result.Attempts, provider.Attempt{
+						Number: attemptNum,
+						Err:    errMsg,
+					})
+				}
+				if err != nil {
+					lastErr = fmt.Errorf("webhook attempt %d (drop_response) failed: %w", attemptNum, err)
+				} else {
+					lastErr = fmt.Errorf("webhook attempt %d response dropped (drop_response)", attemptNum)
+				}
+			}
+
+			if attemptNum < maxAttempts {
+				delay := baseBackoff << (attemptNum - 1)
+				if err := sleepFn(ctx, delay); err != nil {
+					return result, fmt.Errorf("webhook retry backoff interrupted after attempt %d: %w", attemptNum, err)
+				}
+			}
+			continue
+		}
+
+		res, err := singleClient.Send(ctx, rawBody)
+		if len(res.Attempts) > 0 {
+			rec := res.Attempts[0]
+			rec.Number = attemptNum
+			result.Attempts = append(result.Attempts, rec)
+			result.StatusCode = rec.StatusCode
+		}
+		if err == nil {
+			return result, nil
+		}
+		lastErr = err
+		// Non-429 4xx responses are not retryable.
+		if res.StatusCode >= 400 && res.StatusCode < 500 && res.StatusCode != http.StatusTooManyRequests {
+			return result, lastErr
+		}
+		if attemptNum < maxAttempts {
+			delay := baseBackoff << (attemptNum - 1)
+			if err := sleepFn(ctx, delay); err != nil {
+				return result, fmt.Errorf("webhook retry backoff interrupted after attempt %d: %w", attemptNum, err)
+			}
+		}
+	}
+
+	return result, fmt.Errorf("webhook delivery failed after %d attempts: %w", maxAttempts, lastErr)
 }
 
 func buildFixtureOrders(events []config.Event) []fixtureOrder {
@@ -242,5 +517,16 @@ func waitForSettle(ctx context.Context, s *sink.Server, quiet, timeout time.Dura
 				lastChange = time.Now()
 			}
 		}
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
 	}
 }
