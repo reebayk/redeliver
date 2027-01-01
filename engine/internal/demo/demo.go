@@ -108,6 +108,7 @@ type Server struct {
 	Now        func() time.Time
 	RunFunc    RunFunc
 	Logf       func(format string, args ...any)
+	IdleSinks  map[string]*IdleSink
 
 	mu           sync.Mutex
 	running      bool
@@ -233,7 +234,23 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
-	res, err := runFn(ctx, pc.Config, pc.Events, pc.Secret, p, runner.Options{})
+	var res *runner.Result
+	executeRun := func() error {
+		var runErr error
+		res, runErr = runFn(ctx, pc.Config, pc.Events, pc.Secret, p, runner.Options{})
+		return runErr
+	}
+	if idle := s.IdleSinks[pc.Config.Sink]; idle != nil {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		var restoreErr error
+		err, restoreErr = idle.WithPaused(stopCtx, executeRun)
+		stopCancel()
+		if restoreErr != nil {
+			s.logf("demo idle sink restore failed (sink=%s): %v", pc.Config.Sink, restoreErr)
+		}
+	} else {
+		err = executeRun()
+	}
 	if err != nil {
 		s.logf("demo experiment failed (preset=%s seed=%d): %v", req.Preset, s.Seed, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "experiment execution failed"})

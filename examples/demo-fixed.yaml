@@ -1,0 +1,13 @@
+target: http://127.0.0.1:3001/webhooks/payments
+secret_env: WEBHOOK_SECRET
+reset: http://127.0.0.1:3001/__test__/reset
+state: http://127.0.0.1:3001/__test__/state
+health: http://127.0.0.1:3001/health
+sink: 0.0.0.0:4400
+crash_service: store-fixed
+events: events.jsonl
+rules:
+  - {type: at_most_once, effect: shipment, key: order_id}
+  - {type: at_most_once, effect: receipt_email, key: order_id}
+  - {type: exactly_once, effect: shipment, key: order_id, only: [ord_1]}
+  - {type: final_state, path: orders.ord_2.status, equals: refunded}

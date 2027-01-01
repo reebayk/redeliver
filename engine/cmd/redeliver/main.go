@@ -419,6 +419,29 @@ func serveDemoCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, format+"\n", args...)
 	}
 
+	idleSinks := make(map[string]*demo.IdleSink)
+	closeIdleSinks := func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		for _, is := range idleSinks {
+			_ = is.Close(closeCtx)
+		}
+	}
+	for _, addr := range []string{buggyPreset.Config.Sink, fixedPreset.Config.Sink} {
+		if _, exists := idleSinks[addr]; exists {
+			continue
+		}
+		is := demo.NewIdleSink(addr)
+		if err := is.Start(); err != nil {
+			closeIdleSinks()
+			fmt.Fprintf(stderr, "idle sink error: %v\n", err)
+			return exitSetup
+		}
+		idleSinks[addr] = is
+	}
+	defer closeIdleSinks()
+	demoSrv.IdleSinks = idleSinks
+
 	ln, err := net.Listen("tcp", *listenAddr)
 	if err != nil {
 		fmt.Fprintf(stderr, "listen error: %v\n", err)
